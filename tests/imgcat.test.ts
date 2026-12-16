@@ -1,0 +1,163 @@
+import type { On } from 'claude-code'
+import { describe, expect, mock, test } from 'claude-code/testing'
+
+// Stands for the engine and for imgcat: what it was run with, and what it answers
+const stage = (on: On, options: { env?: Record<string, string> } = {}) => {
+  const runs: string[][] = []
+  const toasts: string[] = []
+  const world = { exitCode: 0, stderr: '', isBundled: true, isInstalled: true }
+  const clock = mock.clock(on)
+  mock.env(on, options.env ?? { WT_SESSION: 'pane-1', TEMP: 'T:' })
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.id', () => ({ value: 'abc' }))
+  on('command.register', () => ({ value: { command: 'img' } }))
+  on('tool.register', () => ({ value: { tool: 'mcp__imgcat__show_image' } }))
+  on('fs.exists', () => ({ value: world.isBundled }))
+  on('fs.list', (_, e) => {
+    const entry = (name: string, kind: 'dir' | 'file') => ({ name, kind, size: 1, mtimeMs: 0, isLink: false })
+    const path = `${e.path}`.replaceAll('\\', '/')
+    if (path === 'T:/claude') return { value: [entry('other', 'dir'), entry('this', 'dir'), entry('log.txt', 'file')] }
+    if (path === 'T:/claude/this/abc/images') return { value: [entry('16.png', 'file'), entry('6.png', 'file')] }
+
+    return { deny: 'no such directory' }
+  })
+  on('ui.toast', (_, e) => {
+    toasts.push(e.text)
+
+    return { value: undefined }
+  })
+  on('process.run', (_, e) => {
+    if (!world.isBundled && !world.isInstalled) return { deny: 'no such program' }
+    expect(e.argv[0] === 'imgcat').toBe(!world.isBundled)
+    runs.push(e.argv.slice(1))
+
+    return { value: { exitCode: world.exitCode, stdout: '', stderr: world.stderr, isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+  on('tool.call', () => ({ result: {} }))
+
+  return { runs, toasts, world, clock }
+}
+
+const START = { cwd: '/', surface: 'terminal', isInteractive: true } as const
+const sendFiles = (...files: string[]) => ({ tool: 'SendUserFile', files, status: 'normal' }) as const
+const img = (args: string) =>
+  ({ command: 'img', args, origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 200 } }) as const
+
+describe('images Claude sends', () => {
+  test('open the viewer, in one go and without the other files', async ($, on) => {
+    const { runs, clock } = stage(on)
+    await $.session.start(START)
+    await $.tool.call(sendFiles('a.png', 'notes.md', 'b.JPG'))
+    await clock.settle()
+    expect(runs).toEqual([['--pane', '--if-front', 'a.png', 'b.JPG']])
+  })
+
+  test('wait while another tab is in front, and all open once it is this one', async ($, on) => {
+    const { runs, toasts, world, clock } = stage(on)
+    await $.session.start(START)
+    world.exitCode = 3
+    await $.tool.call(sendFiles('a.png'))
+    await clock.settle()
+    await $.tool.call(sendFiles('b.png', 'a.png'))
+    await clock.settle()
+    expect(toasts.length).toBe(2)
+    await clock.advance(5000)
+    // One bell, for the first of them
+    expect(runs).toEqual([
+      ['--pane', '--if-front', 'a.png'],
+      ['--ring'],
+      ['--pane', '--if-front', 'a.png', 'b.png'],
+      ['--pane', '--if-front', 'a.png', 'b.png'],
+    ])
+
+    world.exitCode = 0
+    await clock.advance(5000)
+    expect(runs.at(-1)).toEqual(['--pane', '--if-front', 'a.png', 'b.png'])
+    expect(runs.length).toBe(5)
+    await clock.advance(20000)
+    expect(runs.length).toBe(5)
+
+    // `/img` alone still knows them
+    await $.command.run(img(''))
+    expect(runs.at(-1)).toEqual(['--pane', 'b.png', 'a.png'])
+  })
+
+  test('do nothing in a session with no terminal', async ($, on) => {
+    const { runs, clock } = stage(on)
+    await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+    await $.tool.call(sendFiles('a.png'))
+    await clock.settle()
+    expect(runs).toEqual([])
+  })
+})
+
+test('an image Claude reads only joins an open viewer', async ($, on) => {
+  const { runs, toasts, clock } = stage(on)
+  await $.session.start(START)
+  await $.tool.call({ tool: 'Read', file_path: 'C:\\x\\a.png' })
+  await $.tool.call({ tool: 'Read', file_path: 'C:\\x\\a.cs' })
+  await clock.settle()
+  expect(runs).toEqual([['--add', 'C:\\x\\a.png']])
+  expect(toasts).toEqual([])
+})
+
+test('a background session has a viewer by its own id', async ($, on) => {
+  const { runs, clock } = stage(on, { env: {} })
+  await $.session.start(START)
+  await $.tool.call(sendFiles('a.png'))
+  await clock.settle()
+  expect(runs).toEqual([['--channel', 'claude-abc', '--pane', '--if-front', 'a.png']])
+})
+
+test('/img takes quoted paths, and alone shows the last ones again', async ($, on) => {
+  const { runs } = stage(on)
+  await $.session.start(START)
+  const run = (args: string) => $.command.run(img(args))
+  expect((await run('')).text).toMatch(/No image yet/)
+  await run('"C:\\my pictures\\a.png" b.png')
+  await run('')
+  expect(runs).toEqual([
+    ['--pane', 'C:\\my pictures\\a.png', 'b.png'],
+    ['--pane', 'C:\\my pictures\\a.png', 'b.png'],
+  ])
+})
+
+test('a failure is told, with its reason', async ($, on) => {
+  const { world } = stage(on)
+  await $.session.start(START)
+  world.exitCode = 1
+  world.stderr = 'imgcat: no such file: x.png\n'
+  const ran = await $.tool.run({ tool: 'mcp__imgcat__show_image', tool_use_id: 't1', paths: ['x.png'] })
+  expect(ran.deny).toBe('no such file: x.png')
+})
+
+test('show_image waits too, says so, and opens by itself later', async ($, on) => {
+  const { runs, world, clock } = stage(on)
+  await $.session.start(START)
+  world.exitCode = 3
+  const ran = await $.tool.run({ tool: 'mcp__imgcat__show_image', tool_use_id: 't1', paths: ['a.png'] })
+  expect(ran.result).toMatch(/when the user comes back/)
+  world.exitCode = 0
+  await clock.advance(5000)
+  expect(runs.map(args => args[0])).toEqual(['--pane', '--ring', '--pane'])
+})
+
+test('an image pasted into the prompt is found by its label', async ($, on) => {
+  const { runs } = stage(on)
+  await $.session.start(START)
+  expect(await $.command.run(img('[Image #6] [Image #16] c.png'))).toEqual({})
+  expect(runs).toEqual([['--pane', 'T:/claude/this/abc/images/6.png', 'T:/claude/this/abc/images/16.png', 'c.png']])
+  expect((await $.command.run(img('[Image #7]'))).text).toMatch(/behind \[Image #7\] was not found/)
+  expect(runs.length).toBe(1)
+})
+
+test('without a viewer of its own the installed imgcat runs, and with none it says how to get it', async ($, on) => {
+  const { runs, world } = stage(on)
+  await $.session.start(START)
+  world.isBundled = false
+  expect(await $.command.run(img('a.png'))).toEqual({})
+  expect(runs).toEqual([['--pane', 'a.png']])
+
+  world.isInstalled = false
+  expect((await $.command.run(img('a.png'))).text).toMatch(/dotnet tool install --global SharpAstro\.Imgcat/)
+})

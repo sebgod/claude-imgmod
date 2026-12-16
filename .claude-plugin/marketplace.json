@@ -1,0 +1,12 @@
+{
+  "name": "claude-imgmod",
+  "owner": {
+    "name": "sebgod"
+  },
+  "plugins": [
+    {
+      "name": "imgcat",
+      "source": "./"
+    }
+  ]
+}

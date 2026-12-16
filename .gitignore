@@ -1,0 +1,4 @@
+# A viewer built by hand, which the mod prefers to the installed one
+viewer/
+# Written by Claude Code
+.claude-plugin/types/
