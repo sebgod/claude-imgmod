@@ -1,6 +1,6 @@
 {
   "name": "imgcat",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Shows the images of a session in a Windows Terminal split beside it, as real pixels",
   "license": "MIT"
 }

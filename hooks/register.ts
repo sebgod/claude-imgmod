@@ -5,12 +5,14 @@ const IMAGE = /\.(png|jpe?g|gif|webp|bmp|tiff?|hei[cf]|jxl|jp2|jxr|exr|hdr|tga|p
 
 // imgcat's exit codes
 const NOT_IN_FRONT = 3
+const NO_VIEWER = 4
 
-type Outcome = { isShown: true } | { isShown: false; isWaiting: true } | { isShown: false; isWaiting: false; reason: string }
+// isByTitle: the focus was not known, so the title of the tab in front decided
+type Outcome = { isShown: true } | { isShown: false; isWaiting: true; isByTitle: boolean } | { isShown: false; isWaiting: false; reason: string }
 
 let isOn = false
 let last: readonly string[] = []
-// Images that had no split yet, because another tab was in front: wt can only split that one
+// Images that had no split yet, because the keyboard was elsewhere: wt can only split the pane that has it
 let waiting: readonly string[] = []
 let poll: { cancel: () => void } | undefined
 let queue: Promise<unknown> = Promise.resolve()
@@ -64,9 +66,13 @@ const stopPolling = () => {
   poll = undefined
 }
 
+/** Whether this pane has the keyboard, as the terminal reports it to Claude Code; `unknown` where it does not. */
+const focusOf = async ($: EngineInterface) => (await $.state.get({ plugin: 'engine', key: 'focus' })).value ?? 'unknown'
+
 /**
- * Shows images in this session's viewer, opening it if this tab is in front; else they wait for that. `isHere` is for what
- * the person typed in this tab, which is in front then.
+ * Shows images in this session's viewer. A viewer that is open takes them at any time. A new one is a split, and wt splits the
+ * pane that has the keyboard, so it opens while that is this one; else the images wait for it. `isHere` is for what the person
+ * typed in this pane.
  */
 const show = ($: EngineInterface, files: readonly string[], isHere = false): Promise<Outcome> =>
   inTurn(async () => {
@@ -74,16 +80,22 @@ const show = ($: EngineInterface, files: readonly string[], isHere = false): Pro
     const wanted = [...waiting, ...files.filter(file => !waiting.includes(file))]
     if (wanted.length === 0) return { isShown: true }
 
-    const ran = await imgcat($, ['--pane', ...(isHere ? [] : ['--if-front']), ...wanted])
-    if (ran.exitCode === NOT_IN_FRONT) {
-      // A toast is drawn in this tab, which is not the one being looked at; a bell marks the tab. Once, not at every look
+    const focus = isHere ? 'focused' : await focusOf($)
+    $.ui.log(`imgcat: ${wanted.length} to show, the focus is ${focus}${isHere ? ' (asked for here)' : ''}`, { to: 'debug' })
+    // --add only serves an open viewer, so it tells whether there is one; --pane then turns that viewer to these images
+    let ran = focus === 'blurred' ? await imgcat($, ['--add', ...wanted]) : undefined
+    if (ran === undefined || ran.exitCode === 0) {
+      // Without a word on the focus imgcat compares the titles of this pane and of the tab in front, which can be wrong
+      ran = await imgcat($, ['--pane', ...(focus === 'unknown' ? ['--if-front'] : []), ...wanted])
+    }
+    if (ran.exitCode === NOT_IN_FRONT || ran.exitCode === NO_VIEWER) {
+      // A toast is drawn in this pane, which may not be the one being looked at; a bell marks the tab. Once, not at every look
       if (waiting.length === 0) await imgcat($, ['--ring']).catch(() => undefined)
       waiting = wanted
-      // The focus tells it at once (below). This is for a terminal that does not tell its focus, and for a tab that is looked
-      // at while another program has the keyboard
+      // The focus tells it at once (below). This is for a terminal that does not report it
       poll ??= $.clock.every(5000, () => showWaiting($))
 
-      return { isShown: false, isWaiting: true }
+      return { isShown: false, isWaiting: true, isByTitle: focus === 'unknown' }
     }
     waiting = []
     stopPolling()
@@ -94,7 +106,7 @@ const show = ($: EngineInterface, files: readonly string[], isHere = false): Pro
   })
 
 const showWaiting = async ($: EngineInterface) => {
-  if (waiting.length > 0) await show($, [])
+  if (waiting.length > 0 && (await focusOf($)) !== 'blurred') await show($, [])
 }
 
 /** As show, from a hook that must not wait for it or fail with it. */
@@ -107,7 +119,7 @@ const showLater = ($: EngineInterface, files: readonly string[]) => {
 
       return
     }
-    $.ui.toast(`${files.length === 1 ? 'An image opens' : `${files.length} images open`} here when you are back in this tab`)
+    $.ui.toast(`${files.length === 1 ? 'An image opens' : `${files.length} images open`} here when you are back in this pane`)
   })
 }
 
@@ -159,9 +171,13 @@ export const register: Register = on => {
       return { result: `The viewer beside this session shows ${paths.join(', ')} to the user now. You have not seen what is in it.` }
     }
 
-    return shown.isWaiting
-      ? { result: `Another tab is in front, so the viewer opens with ${paths.join(', ')} when the user comes back to this one.` }
-      : { deny: shown.reason }
+    if (!shown.isWaiting) return { deny: shown.reason }
+
+    const why = shown.isByTitle
+      ? 'The terminal does not report whether this pane has the keyboard, and the tab in front has another title than this one'
+      : 'The user is not in this pane right now'
+
+    return { result: `${why}, so the viewer opens with ${paths.join(', ')} when they come back to it. Typing /img opens it at once.` }
   })
 
   on('command.run', { command: 'img' }, async ($, e) => {
@@ -174,7 +190,7 @@ export const register: Register = on => {
       .catch(failed)
     if (shown.isShown) return {}
 
-    return { text: shown.isWaiting ? 'The viewer opens when this tab is in front.' : shown.reason }
+    return { text: shown.isWaiting ? 'The viewer opens when you are back in this pane.' : shown.reason }
   })
 
   // What Claude sends the person is meant to be looked at: it opens the viewer

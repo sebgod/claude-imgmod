@@ -5,7 +5,25 @@ import { describe, expect, mock, test } from 'claude-code/testing'
 const stage = (on: On, options: { env?: Record<string, string> } = {}) => {
   const runs: string[][] = []
   const toasts: string[] = []
-  const world = { exitCode: 0, stderr: '', isBundled: true, isInstalled: true }
+  const world = {
+    // What imgcat answers whatever it is asked, when not undefined
+    exitCode: undefined as number | undefined,
+    stderr: '',
+    isBundled: true,
+    isInstalled: true,
+    hasViewer: false,
+    isTitleInFront: true,
+    focus: 'focused' as 'focused' | 'blurred' | 'unknown' | undefined,
+  }
+  const answer = (args: readonly string[]) => {
+    if (world.exitCode !== undefined) return world.exitCode
+    if (args.includes('--add')) return world.hasViewer ? 0 : 4
+    if (!args.includes('--pane')) return 0
+    if (!world.hasViewer && args.includes('--if-front') && !world.isTitleInFront) return 3
+    world.hasViewer = true
+
+    return 0
+  }
   const clock = mock.clock(on)
   mock.env(on, options.env ?? { WT_SESSION: 'pane-1', TEMP: 'T:' })
   on('session.start', (_, e) => ({ cwd: e.cwd }))
@@ -31,9 +49,10 @@ const stage = (on: On, options: { env?: Record<string, string> } = {}) => {
     expect(e.argv[0] === 'imgcat').toBe(!world.isBundled)
     runs.push(e.argv.slice(1))
 
-    return { value: { exitCode: world.exitCode, stdout: '', stderr: world.stderr, isStdoutTruncated: false, isStderrTruncated: false } }
+    return { value: { exitCode: answer(e.argv), stdout: '', stderr: world.stderr, isStdoutTruncated: false, isStderrTruncated: false } }
   })
   on('tool.call', () => ({ result: {} }))
+  on('state.get', () => ({ value: { value: world.focus, version: 1 } }))
 
   return { runs, toasts, world, clock }
 }
@@ -49,37 +68,84 @@ describe('images Claude sends', () => {
     await $.session.start(START)
     await $.tool.call(sendFiles('a.png', 'notes.md', 'b.JPG'))
     await clock.settle()
-    expect(runs).toEqual([['--pane', '--if-front', 'a.png', 'b.JPG']])
+    expect(runs).toEqual([['--pane', 'a.png', 'b.JPG']])
   })
 
-  test('wait while another tab is in front, and all open once it is this one', async ($, on) => {
+  test('wait while the keyboard is elsewhere, and all open once it is here', async ($, on) => {
     const { runs, toasts, world, clock } = stage(on)
     await $.session.start(START)
-    world.exitCode = 3
+    world.focus = 'blurred'
     await $.tool.call(sendFiles('a.png'))
     await clock.settle()
     await $.tool.call(sendFiles('b.png', 'a.png'))
     await clock.settle()
     expect(toasts.length).toBe(2)
-    await clock.advance(5000)
-    // One bell, for the first of them
-    expect(runs).toEqual([
-      ['--pane', '--if-front', 'a.png'],
-      ['--ring'],
-      ['--pane', '--if-front', 'a.png', 'b.png'],
-      ['--pane', '--if-front', 'a.png', 'b.png'],
-    ])
+    // One bell, for the first of them; and nothing is run again and again while they wait
+    await clock.advance(60000)
+    expect(runs).toEqual([['--add', 'a.png'], ['--ring'], ['--add', 'a.png', 'b.png']])
 
-    world.exitCode = 0
+    world.focus = 'focused'
     await clock.advance(5000)
-    expect(runs.at(-1)).toEqual(['--pane', '--if-front', 'a.png', 'b.png'])
-    expect(runs.length).toBe(5)
+    expect(runs.slice(3)).toEqual([['--pane', 'a.png', 'b.png']])
     await clock.advance(20000)
-    expect(runs.length).toBe(5)
+    expect(runs.length).toBe(4)
 
     // `/img` alone still knows them
     await $.command.run(img(''))
     expect(runs.at(-1)).toEqual(['--pane', 'b.png', 'a.png'])
+  })
+
+  test('do not look at titles when the focus is known', async ($, on) => {
+    // A tab can carry the name of another session: the title then says this is not the one in front
+    const { runs, world, clock } = stage(on)
+    await $.session.start(START)
+    world.isTitleInFront = false
+    await $.tool.call(sendFiles('a.png'))
+    await clock.settle()
+    expect(runs).toEqual([['--pane', 'a.png']])
+
+    // Nor the other way round: the right title does not open a split while the keyboard is elsewhere
+    world.isTitleInFront = true
+    world.hasViewer = false
+    world.focus = 'blurred'
+    await $.tool.call(sendFiles('b.png'))
+    await clock.settle()
+    expect(runs.slice(1)).toEqual([['--add', 'b.png'], ['--ring']])
+  })
+
+  test('show in an open viewer at once, wherever the keyboard is', async ($, on) => {
+    const { runs, toasts, world, clock } = stage(on)
+    await $.session.start(START)
+    world.hasViewer = true
+    world.focus = 'blurred'
+    await $.tool.call(sendFiles('a.png'))
+    await clock.settle()
+    expect(runs).toEqual([
+      ['--add', 'a.png'],
+      ['--pane', 'a.png'],
+    ])
+    expect(toasts).toEqual([])
+  })
+
+  test('go by the title where the focus is not known', async ($, on) => {
+    const { runs, world, clock } = stage(on)
+    await $.session.start(START)
+    for (const focus of ['unknown', undefined] as const) {
+      world.focus = focus
+      world.hasViewer = false
+      world.isTitleInFront = false
+      await $.tool.call(sendFiles('a.png'))
+      await clock.settle()
+      await clock.advance(5000)
+      world.isTitleInFront = true
+      await clock.advance(5000)
+      expect(runs.splice(0)).toEqual([
+        ['--pane', '--if-front', 'a.png'],
+        ['--ring'],
+        ['--pane', '--if-front', 'a.png'],
+        ['--pane', '--if-front', 'a.png'],
+      ])
+    }
   })
 
   test('do nothing in a session with no terminal', async ($, on) => {
@@ -106,7 +172,7 @@ test('a background session has a viewer by its own id', async ($, on) => {
   await $.session.start(START)
   await $.tool.call(sendFiles('a.png'))
   await clock.settle()
-  expect(runs).toEqual([['--channel', 'claude-abc', '--pane', '--if-front', 'a.png']])
+  expect(runs).toEqual([['--channel', 'claude-abc', '--pane', 'a.png']])
 })
 
 test('/img takes quoted paths, and alone shows the last ones again', async ($, on) => {
@@ -134,12 +200,21 @@ test('a failure is told, with its reason', async ($, on) => {
 test('show_image waits too, says so, and opens by itself later', async ($, on) => {
   const { runs, world, clock } = stage(on)
   await $.session.start(START)
-  world.exitCode = 3
+  world.focus = 'blurred'
   const ran = await $.tool.run({ tool: 'mcp__imgcat__show_image', tool_use_id: 't1', paths: ['a.png'] })
-  expect(ran.result).toMatch(/when the user comes back/)
-  world.exitCode = 0
+  expect(ran.result).toMatch(/when they come back/)
+  world.focus = 'focused'
   await clock.advance(5000)
-  expect(runs.map(args => args[0])).toEqual(['--pane', '--ring', '--pane'])
+  expect(runs.map(args => args[0])).toEqual(['--add', '--ring', '--pane'])
+})
+
+test('show_image tells when only the title decided', async ($, on) => {
+  const { world } = stage(on)
+  await $.session.start(START)
+  world.focus = 'unknown'
+  world.isTitleInFront = false
+  const ran = await $.tool.run({ tool: 'mcp__imgcat__show_image', tool_use_id: 't1', paths: ['a.png'] })
+  expect(ran.result).toMatch(/does not report.*another title/)
 })
 
 test('an image pasted into the prompt is found by its label', async ($, on) => {

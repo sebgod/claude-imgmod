@@ -24,15 +24,17 @@ Then at the prompt of a Claude Code session in the terminal:
 - `/img <path> [path ...]` shows images; `/img` alone opens the last ones again. An image or a path pasted into the prompt,
   which turns into `[Image #1]`, works as well.
 - Ask in plain words ("show me both sheets") and Claude calls `show_image`. It costs no image tokens: Claude does not see them.
-- Each session has a viewer of its own. A split opens only in the session's own tab: while another tab is in front the
-  images wait, the tab gets a bell, and they open when you are back.
+- Each session has a viewer of its own. A split opens only beside the session, and only while you are there: while another
+  tab or another program has the keyboard the images wait, the tab gets a bell, and they open when you are back. A viewer that
+  is open shows them at once.
 
 In the viewer: `n` and `p`, Page Down and Page Up, or Alt and the wheel go to the next and previous image. `f` fits, `1` is one
 to one, `+`, `-` or the wheel zoom, arrows or a drag move, `q` closes.
 
 ## Limits
 
-- Two tabs with the same title are taken for each other, since the title is all Windows Terminal tells about the tab in front.
+- Where Claude Code does not know whether the pane has the keyboard, the title of the tab in front decides. A tab with another
+  name than its session then makes the images wait, and a tab with the same name gets the split.
 - The file behind `[Image #1]` is looked up in Claude Code's temporary folder, a place it does not document. Should that change,
   `/img` asks for the path instead.
 
