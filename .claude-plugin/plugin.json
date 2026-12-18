@@ -1,6 +1,9 @@
 {
   "name": "imgcat",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Shows the images of a session in a Windows Terminal split beside it, as real pixels",
+  "author": {
+    "name": "Sebastian Godelet"
+  },
   "license": "MIT"
 }

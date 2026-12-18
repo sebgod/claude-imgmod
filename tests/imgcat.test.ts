@@ -5,6 +5,9 @@ import { describe, expect, mock, test } from 'claude-code/testing'
 const stage = (on: On, options: { env?: Record<string, string> } = {}) => {
   const runs: string[][] = []
   const toasts: string[] = []
+  // What was written, by path: the session's log
+  const files = new Map<string, string>()
+  const removed: string[] = []
   const world = {
     // What imgcat answers whatever it is asked, when not undefined
     exitCode: undefined as number | undefined,
@@ -14,6 +17,8 @@ const stage = (on: On, options: { env?: Record<string, string> } = {}) => {
     hasViewer: false,
     isTitleInFront: true,
     focus: 'focused' as 'focused' | 'blurred' | 'unknown' | undefined,
+    // The logs in imgcat's folder, by name, and when each was written last
+    logs: new Map<string, number>(),
   }
   const answer = (args: readonly string[]) => {
     if (world.exitCode !== undefined) return world.exitCode
@@ -36,9 +41,30 @@ const stage = (on: On, options: { env?: Record<string, string> } = {}) => {
     const path = `${e.path}`.replaceAll('\\', '/')
     if (path === 'T:/claude') return { value: [entry('other', 'dir'), entry('this', 'dir'), entry('log.txt', 'file')] }
     if (path === 'T:/claude/this/abc/images') return { value: [entry('16.png', 'file'), entry('6.png', 'file')] }
+    if (path === 'T:/imgcat') {
+      return { value: [...world.logs].map(([name, mtimeMs]) => ({ ...entry(name, 'file'), mtimeMs })) }
+    }
 
     return { deny: 'no such directory' }
   })
+  // The engine hands paths on with backslashes
+  const slashed = (path: string) => path.replaceAll('\\', '/')
+  on('fs.read', (_, e) => {
+    const text = files.get(slashed(e.path))
+
+    return text === undefined ? { deny: 'no such file' } : { value: text }
+  })
+  on('fs.write', (_, e) => {
+    files.set(slashed(e.path), e.text)
+
+    return { value: undefined }
+  })
+  on('fs.remove', (_, e) => {
+    removed.push(slashed(e.path))
+
+    return { value: undefined }
+  })
+  on('ui.log', () => ({ value: undefined }))
   on('ui.toast', (_, e) => {
     toasts.push(e.text)
 
@@ -54,7 +80,7 @@ const stage = (on: On, options: { env?: Record<string, string> } = {}) => {
   on('tool.call', () => ({ result: {} }))
   on('state.get', () => ({ value: { value: world.focus, version: 1 } }))
 
-  return { runs, toasts, world, clock }
+  return { runs, toasts, files, removed, world, clock }
 }
 
 const START = { cwd: '/', surface: 'terminal', isInteractive: true } as const
@@ -86,7 +112,7 @@ describe('images Claude sends', () => {
 
     world.focus = 'focused'
     await clock.advance(5000)
-    expect(runs.slice(3)).toEqual([['--pane', 'a.png', 'b.png']])
+    expect(runs.slice(3)).toEqual([['--pane', '--if-front', 'a.png', 'b.png']])
     await clock.advance(20000)
     expect(runs.length).toBe(4)
 
@@ -111,6 +137,30 @@ describe('images Claude sends', () => {
     await $.tool.call(sendFiles('b.png'))
     await clock.settle()
     expect(runs.slice(1)).toEqual([['--add', 'b.png'], ['--ring']])
+  })
+
+  test('a wait that reads the focus here still asks whether this tab is in front', async ($, on) => {
+    // The focus read "focused" in a tab behind, and its images split the tab in front, another session's (2026-12-19)
+    const { runs, toasts, world, clock } = stage(on)
+    await $.session.start(START)
+    world.focus = 'blurred'
+    await $.tool.call(sendFiles('a.png', 'b.png'))
+    await clock.settle()
+    world.focus = 'focused'
+    world.isTitleInFront = false
+    await clock.advance(10000)
+    expect(runs).toEqual([
+      ['--add', 'a.png', 'b.png'],
+      ['--ring'],
+      ['--pane', '--if-front', 'a.png', 'b.png'],
+      ['--pane', '--if-front', 'a.png', 'b.png'],
+    ])
+    // Told once that /img opens them, which does not ask
+    expect(toasts.slice(1)).toEqual(['2 images wait: imgcat cannot tell this tab is in front. /img opens them here'])
+    await $.command.run(img(''))
+    expect(runs.at(-1)).toEqual(['--pane', 'a.png', 'b.png'])
+    await clock.advance(20000)
+    expect(runs.length).toBe(5)
   })
 
   test('show in an open viewer at once, wherever the keyboard is', async ($, on) => {
@@ -224,6 +274,32 @@ test('an image pasted into the prompt is found by its label', async ($, on) => {
   expect(runs).toEqual([['--pane', 'T:/claude/this/abc/images/6.png', 'T:/claude/this/abc/images/16.png', 'c.png']])
   expect((await $.command.run(img('[Image #7]'))).text).toMatch(/behind \[Image #7\] was not found/)
   expect(runs.length).toBe(1)
+})
+
+test('the log says what was asked, the focus read and what imgcat answered', async ($, on) => {
+  const { files, world, clock } = stage(on)
+  await $.session.start(START)
+  world.focus = 'blurred'
+  await $.tool.call(sendFiles('a.png'))
+  await clock.settle()
+  const lines = (files.get('T:/imgcat/claude-abc.log') ?? '').trimEnd().split('\n').map(line => line.replace(/^\S+ /, ''))
+  expect(lines).toEqual([
+    'started: the mod unknown, the terminal pane pane-1',
+    '1 to show for claude, the focus is blurred',
+    'imgcat --add (1 files): 4',
+    'imgcat --ring: 0',
+  ])
+})
+
+test('logs not written for a week go', async ($, on) => {
+  const { removed, world, clock } = stage(on)
+  const now = clock.now()
+  world.logs.set('claude-old.log', now - 8 * 24 * 3600 * 1000)
+  world.logs.set('claude-new.log', now - 3600 * 1000)
+  world.logs.set('other.log', now - 8 * 24 * 3600 * 1000)
+  await $.session.start(START)
+  await clock.settle()
+  expect(removed).toEqual(['T:/imgcat/claude-old.log'])
 })
 
 test('without a viewer of its own the installed imgcat runs, and with none it says how to get it', async ($, on) => {

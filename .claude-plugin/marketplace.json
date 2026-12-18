@@ -3,6 +3,7 @@
   "owner": {
     "name": "sebgod"
   },
+  "description": "Claude Code mods by sebgod: imgcat shows a session's images in a Windows Terminal split, as real pixels",
   "plugins": [
     {
       "name": "imgcat",
