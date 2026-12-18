@@ -110,9 +110,10 @@ describe('images Claude sends', () => {
     await clock.advance(60000)
     expect(runs).toEqual([['--add', 'a.png'], ['--ring'], ['--add', 'a.png', 'b.png']])
 
+    // At the next look, and a moment later
     world.focus = 'focused'
-    await clock.advance(5000)
-    expect(runs.slice(3)).toEqual([['--pane', '--if-front', 'a.png', 'b.png']])
+    await clock.advance(6000)
+    expect(runs.slice(3)).toEqual([['--pane', 'a.png', 'b.png']])
     await clock.advance(20000)
     expect(runs.length).toBe(4)
 
@@ -139,28 +140,29 @@ describe('images Claude sends', () => {
     expect(runs.slice(1)).toEqual([['--add', 'b.png'], ['--ring']])
   })
 
-  test('a wait that reads the focus here still asks whether this tab is in front', async ($, on) => {
-    // The focus read "focused" in a tab behind, and its images split the tab in front, another session's (2026-12-19)
-    const { runs, toasts, world, clock } = stage(on)
+  test('waiting images open once the focus has stayed in this pane, not as it goes past', async ($, on) => {
+    // A split that followed the focus at once opened in another session's tab (2026-12-19). The title of the tab in front
+    // does not tell it either: a tab can show another title than its session's console has
+    const { runs, world, clock } = stage(on)
     await $.session.start(START)
     world.focus = 'blurred'
+    world.isTitleInFront = false
     await $.tool.call(sendFiles('a.png', 'b.png'))
     await clock.settle()
+
+    // Past it: the look at 5 s finds the focus here, and gone a moment later
     world.focus = 'focused'
-    world.isTitleInFront = false
-    await clock.advance(10000)
-    expect(runs).toEqual([
-      ['--add', 'a.png', 'b.png'],
-      ['--ring'],
-      ['--pane', '--if-front', 'a.png', 'b.png'],
-      ['--pane', '--if-front', 'a.png', 'b.png'],
-    ])
-    // Told once that /img opens them, which does not ask
-    expect(toasts.slice(1)).toEqual(['2 images wait: imgcat cannot tell this tab is in front. /img opens them here'])
-    await $.command.run(img(''))
-    expect(runs.at(-1)).toEqual(['--pane', 'a.png', 'b.png'])
-    await clock.advance(20000)
-    expect(runs.length).toBe(5)
+    await clock.advance(5400)
+    world.focus = 'blurred'
+    await clock.advance(600)
+    expect(runs).toEqual([['--add', 'a.png', 'b.png'], ['--ring']])
+
+    // Staying: the look at 10 s finds it, and still a moment later
+    world.focus = 'focused'
+    await clock.advance(4999)
+    expect(runs.length).toBe(2)
+    await clock.advance(1000)
+    expect(runs.slice(2)).toEqual([['--pane', 'a.png', 'b.png']])
   })
 
   test('show in an open viewer at once, wherever the keyboard is', async ($, on) => {
@@ -254,7 +256,7 @@ test('show_image waits too, says so, and opens by itself later', async ($, on) =
   const ran = await $.tool.run({ tool: 'mcp__imgcat__show_image', tool_use_id: 't1', paths: ['a.png'] })
   expect(ran.result).toMatch(/when they come back/)
   world.focus = 'focused'
-  await clock.advance(5000)
+  await clock.advance(6000)
   expect(runs.map(args => args[0])).toEqual(['--add', '--ring', '--pane'])
 })
 

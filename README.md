@@ -38,9 +38,8 @@ to one, `+`, `-` or the wheel zoom, arrows or a drag move, `q` closes.
 - Windows Terminal splits the pane that has the keyboard, and no command names another. So the focus as Claude Code reports it
   decides, and where it does not know, the title of the tab in front. A tab with another name than its session then makes the
   images wait, and a tab with the same name gets the split.
-- Images that waited ask the title too when you come back, since the focus once read "focused" in a tab behind and its images
-  split the tab in front. A tab with another name than its session then keeps them waiting, says so once, and `/img` opens
-  them.
+- Images that waited open once the keyboard has stayed in the session's pane for a second, not as you go past its tab: wt
+  would split the pane you went on to.
 - The file behind `[Image #1]` is looked up in Claude Code's temporary folder, a place it does not document. Should that change,
   `/img` asks for the path instead.
 

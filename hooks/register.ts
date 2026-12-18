@@ -10,6 +10,9 @@ const NO_VIEWER = 4
 // A session's log keeps its last lines, and one not written for a week goes
 const LOG_LINES = 400
 const KEEP_LOGS = 7 * 24 * 3600 * 1000
+// How long the focus stays in this pane before images that waited split it: a person going through the tabs passes it for
+// less, and wt splits the pane they went on to
+const SETTLE = 1000
 
 // isByTitle: the focus was not known, so the title of the tab in front decided
 type Outcome = { isShown: true } | { isShown: false; isWaiting: true; isByTitle: boolean } | { isShown: false; isWaiting: false; reason: string }
@@ -22,8 +25,6 @@ let isOn = false
 let last: readonly string[] = []
 // Images that had no split yet, because the keyboard was elsewhere: wt can only split the pane that has it
 let waiting: readonly string[] = []
-// Whether the person was told that /img opens them, once a wait saw the focus here but another title in front
-let isToldOfImg = false
 let poll: { cancel: () => void } | undefined
 let queue: Promise<unknown> = Promise.resolve()
 let logged: Promise<unknown> = Promise.resolve()
@@ -130,27 +131,20 @@ const show = ($: EngineInterface, files: readonly string[], by: Asker): Promise<
     // --add only serves an open viewer, so it tells whether there is one; --pane then turns that viewer to these images
     let ran = focus === 'blurred' ? await imgcat($, ['--add', ...wanted]) : undefined
     if (ran === undefined || ran.exitCode === 0) {
-      // Without a word on the focus imgcat compares the titles of this pane and of the tab in front, which can be wrong. A wait
-      // asks that as well: the focus once read "focused" in a tab behind, and its images split the tab in front (2026-12-19)
-      ran = await imgcat($, ['--pane', ...(focus === 'unknown' || by === 'wait' ? ['--if-front'] : []), ...wanted])
+      // Without a word on the focus imgcat compares the titles of this pane and of the tab in front, which can be wrong: a tab
+      // can show another title than its session's console has
+      ran = await imgcat($, ['--pane', ...(focus === 'unknown' ? ['--if-front'] : []), ...wanted])
     }
     if (ran.exitCode === NOT_IN_FRONT || ran.exitCode === NO_VIEWER) {
       // A toast is drawn in this pane, which may not be the one being looked at; a bell marks the tab. Once, not at every look
       if (waiting.length === 0) await imgcat($, ['--ring']).catch(() => undefined)
-      if (by === 'wait' && focus === 'focused' && !isToldOfImg) {
-        // The focus says the person is here and the title says not. They know which, and /img does not ask
-        isToldOfImg = true
-        const count = wanted.length === 1 ? 'An image waits' : `${wanted.length} images wait`
-        $.ui.toast(`${count}: imgcat cannot tell this tab is in front. /img opens ${wanted.length === 1 ? 'it' : 'them'} here`)
-      }
       waiting = wanted
-      // The focus tells it at once (below). This is for a terminal that does not report it, and for a title that comes right
+      // The focus tells it (below). This is for a terminal that does not report it
       poll ??= $.clock.every(5000, () => showWaiting($))
 
       return { isShown: false, isWaiting: true, isByTitle: focus === 'unknown' }
     }
     waiting = []
-    isToldOfImg = false
     stopPolling()
 
     return ran.exitCode === 0
@@ -158,8 +152,20 @@ const show = ($: EngineInterface, files: readonly string[], by: Asker): Promise<
       : { isShown: false, isWaiting: false, reason: ran.stderr.trim().replace(/^imgcat: /, '') || `imgcat ended with ${ran.exitCode}` }
   })
 
+/**
+ * Shows the images that waited, once the person is here: the focus is in this pane, and still is a moment later. A split that
+ * followed the focus at once opened in another session's tab (2026-12-19), most likely as the person went past this one.
+ */
 const showWaiting = async ($: EngineInterface) => {
-  if (waiting.length > 0 && (await focusOf($)) !== 'blurred') await show($, [], 'wait')
+  if (waiting.length === 0) return
+  const focus = await focusOf($)
+  if (focus === 'blurred') return
+  if (focus === 'focused') {
+    await $.clock.sleep(SETTLE)
+    if (waiting.length === 0 || (await focusOf($)) !== 'focused') return
+  }
+
+  await show($, [], 'wait')
 }
 
 /** As show, from a hook that must not wait for it or fail with it. */
