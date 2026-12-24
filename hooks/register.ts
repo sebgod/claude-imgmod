@@ -6,6 +6,7 @@ const IMAGE = /\.(png|jpe?g|gif|webp|bmp|tiff?|hei[cf]|jxl|jp2|jxr|exr|hdr|tga|p
 // imgcat's exit codes
 const NOT_IN_FRONT = 3
 const NO_VIEWER = 4
+const WRONG_USAGE = 2
 
 // A session's log keeps its last lines, and one not written for a week goes
 const LOG_LINES = 400
@@ -13,6 +14,12 @@ const KEEP_LOGS = 7 * 24 * 3600 * 1000
 // How long the focus stays in this pane before images that waited split it: a person going through the tabs passes it for
 // less, and wt splits the pane they went on to
 const SETTLE = 1000
+// A split takes the keyboard for a moment and gives it back: .1 s, on a busy machine up to 3 s. Once it left this pane and is not back
+// after BACK_WAIT, the person had gone, and the split is where they went. LATE_WAIT is how much later than that the terminal may tell it
+const BACK_WAIT = 4000
+const LATE_WAIT = 6000
+const LOOK = 250
+const CLOSE_TRIES = 5
 
 // isByTitle: the focus was not known, so the title of the tab in front decided
 type Outcome = { isShown: true } | { isShown: false; isWaiting: true; isByTitle: boolean } | { isShown: false; isWaiting: false; reason: string }
@@ -28,6 +35,11 @@ let waiting: readonly string[] = []
 let poll: { cancel: () => void } | undefined
 let queue: Promise<unknown> = Promise.resolve()
 let logged: Promise<unknown> = Promise.resolve()
+let told: Promise<unknown> = Promise.resolve()
+// When the keyboard came to this pane and left it, the newest at the end
+let moves: readonly { at: number; isHere: boolean }[] = []
+// An imgcat from before 7.3 does not know the late look
+let hasLateLook = true
 
 const failed = (error: Error): Outcome => ({ isShown: false, isWaiting: false, reason: error.message })
 
@@ -55,7 +67,7 @@ const pruneLogs = async ($: EngineInterface) => {
   const folder = await logFolder($)
   const now = await $.clock.now()
   for (const entry of await $.fs.list(folder).catch(() => [])) {
-    if (entry.kind !== 'file' || !/^claude-.+\.log$/.test(entry.name) || now - entry.mtimeMs <= KEEP_LOGS) continue
+    if (entry.kind !== 'file' || !/^claude-.+\.(log|focus)$/.test(entry.name) || now - entry.mtimeMs <= KEEP_LOGS) continue
     await $.fs.remove(`${folder}/${entry.name}`).catch(() => undefined)
   }
 }
@@ -116,9 +128,76 @@ const stopPolling = () => {
 /** Whether this pane has the keyboard, as the terminal reports it to Claude Code; `unknown` where it does not. */
 const focusOf = async ($: EngineInterface) => (await $.state.get({ plugin: 'engine', key: 'focus' })).value ?? 'unknown'
 
+/** Notes that the keyboard came to this pane or left it. By the engine's word on each change, and by a look, should one be missed. */
+const note = async ($: EngineInterface, focus: string) => {
+  const isHere = focus === 'focused'
+  if ((!isHere && focus !== 'blurred') || moves.at(-1)?.isHere === isHere) return
+  moves = [...moves, { at: await $.clock.now(), isHere }].slice(-20)
+}
+
+/**
+ * Writes where the keyboard is into this session's file, `claude-<session id>.focus`, which imgcat reads right before it splits: it
+ * takes seconds to start on a busy machine, and the person may be in another tab by then. What is written is what holds then, not when it
+ * was asked for, so the last one written is always true.
+ */
+const tellFocus = ($: EngineInterface): Promise<string> => {
+  const writing = told.then(async () => {
+    const file = `${await logFolder($)}/claude-${await $.session.id()}.focus`
+    await $.fs.write(file, `${await focusOf($)}`)
+
+    return file
+  })
+  told = writing.catch(() => undefined)
+
+  return writing
+}
+
+/**
+ * Whether a split made since a time is beside this session: it took the keyboard from this pane and gave it back. Where the keyboard
+ * left and stays away, the person had gone on before the split, and wt split the pane they went to. Where it never left, the split
+ * can only be here.
+ */
+const isBesideUs = async ($: EngineInterface, since: number): Promise<boolean> => {
+  const opened = await $.clock.now()
+  for (;;) {
+    await note($, await focusOf($))
+    const now = await $.clock.now()
+    const seen = moves.filter(move => move.at >= since)
+    const left = seen.findIndex(move => !move.isHere)
+    if (left >= 0 && seen.slice(left).some(move => move.isHere)) return true
+    if (left >= 0 && now - (seen[left]?.at ?? now) >= BACK_WAIT) return false
+    if (left < 0 && now - opened >= LATE_WAIT) return true
+    await $.clock.sleep(LOOK)
+  }
+}
+
+/** Closes this session's viewer; one that is only starting is not there yet, so more than once. */
+const closeViewer = async ($: EngineInterface) => {
+  for (let i = 0; i < CLOSE_TRIES; i++) {
+    if ((await imgcat($, ['--close'])).exitCode !== NO_VIEWER) return
+    await $.clock.sleep(SETTLE)
+  }
+}
+
+/** Opens the split, or hands the images to the viewer that is open. */
+const openPane = async ($: EngineInterface, files: readonly string[], focus: string) => {
+  // Without a word on the focus imgcat compares the titles of this pane and of the tab in front, which can be wrong: a tab
+  // can show another title than its session's console has
+  if (focus === 'unknown') return imgcat($, ['--pane', '--if-front', ...files])
+
+  const file = hasLateLook && (await focusOf($)) !== 'unknown' ? await tellFocus($).catch(() => undefined) : undefined
+  if (file === undefined) return imgcat($, ['--pane', ...files])
+  const ran = await imgcat($, ['--pane', '--if-focused', file, ...files])
+  if (ran.exitCode !== WRONG_USAGE) return ran
+  hasLateLook = false
+
+  return imgcat($, ['--pane', ...files])
+}
+
 /**
  * Shows images in this session's viewer. A viewer that is open takes them at any time. A new one is a split, and wt splits the
- * pane that has the keyboard, so it opens while that is this one; else the images wait for it.
+ * pane that has the keyboard, so it opens while that is this one; else the images wait for it. One that opened elsewhere all the same
+ * is closed again, and they wait too.
  */
 const show = ($: EngineInterface, files: readonly string[], by: Asker): Promise<Outcome> =>
   inTurn(async () => {
@@ -126,16 +205,19 @@ const show = ($: EngineInterface, files: readonly string[], by: Asker): Promise<
     const wanted = [...waiting, ...files.filter(file => !waiting.includes(file))]
     if (wanted.length === 0) return { isShown: true }
 
+    const since = await $.clock.now()
     const focus = by === 'person' ? 'focused' : await focusOf($)
     log($, `${wanted.length} to show for ${by}, the focus is ${focus}`)
     // --add only serves an open viewer, so it tells whether there is one; --pane then turns that viewer to these images
     let ran = focus === 'blurred' ? await imgcat($, ['--add', ...wanted]) : undefined
-    if (ran === undefined || ran.exitCode === 0) {
-      // Without a word on the focus imgcat compares the titles of this pane and of the tab in front, which can be wrong: a tab
-      // can show another title than its session's console has
-      ran = await imgcat($, ['--pane', ...(focus === 'unknown' ? ['--if-front'] : []), ...wanted])
+    if (ran === undefined || ran.exitCode === 0) ran = await openPane($, wanted, focus)
+    let isElsewhere = false
+    if (/^split\b/m.test(ran.stdout) && (await focusOf($)) !== 'unknown' && !(await isBesideUs($, since))) {
+      log($, 'the split is not beside this session: the keyboard had gone before it opened. Closing it')
+      await closeViewer($)
+      isElsewhere = true
     }
-    if (ran.exitCode === NOT_IN_FRONT || ran.exitCode === NO_VIEWER) {
+    if (isElsewhere || ran.exitCode === NOT_IN_FRONT || ran.exitCode === NO_VIEWER) {
       // A toast is drawn in this pane, which may not be the one being looked at; a bell marks the tab. Once, not at every look
       if (waiting.length === 0) await imgcat($, ['--ring']).catch(() => undefined)
       waiting = wanted
@@ -281,7 +363,11 @@ export const register: Register = on => {
 
   on('state.set', { plugin: 'engine', key: 'focus' }, async ($, e, next) => {
     const set = await next(e)
-    if (isOn) log($, `the focus is ${e.value} now`)
+    if (isOn) {
+      await note($, `${e.value}`)
+      tellFocus($).catch(() => undefined)
+      log($, `the focus is ${e.value} now`)
+    }
     if (e.value === 'focused' && waiting.length > 0) $.clock.after(0, () => showWaiting($))
 
     return set

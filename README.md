@@ -39,7 +39,10 @@ to one, `+`, `-` or the wheel zoom, arrows or a drag move, `q` closes.
   decides, and where it does not know, the title of the tab in front. A tab with another name than its session then makes the
   images wait, and a tab with the same name gets the split.
 - Images that waited open once the keyboard has stayed in the session's pane for a second, not as you go past its tab: wt
-  would split the pane you went on to.
+  would split the pane you went on to. imgcat asks once more right before it splits, since it is seconds in starting on a busy
+  machine. And a split takes the keyboard from the pane for a moment and gives it back; where the keyboard left and did not come
+  back, the split opened in the tab you went to, so it is closed again and the images wait. This needs imgcat 7.3 or later (`dotnet
+  tool update --global SharpAstro.Imgcat`).
 - The file behind `[Image #1]` is looked up in Claude Code's temporary folder, a place it does not document. Should that change,
   `/img` asks for the path instead.
 
