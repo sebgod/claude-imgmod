@@ -38,7 +38,7 @@ let logged: Promise<unknown> = Promise.resolve()
 let told: Promise<unknown> = Promise.resolve()
 // When the keyboard came to this pane and left it, the newest at the end
 let moves: readonly { at: number; isHere: boolean }[] = []
-// An imgcat from before 7.3 does not know the late look
+// An imgcat from before 7.4 does not know the late look
 let hasLateLook = true
 
 const failed = (error: Error): Outcome => ({ isShown: false, isWaiting: false, reason: error.message })

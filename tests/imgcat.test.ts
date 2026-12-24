@@ -20,7 +20,7 @@ const stage = (on: On, options: { env?: Record<string, string> } = {}) => {
     focus: 'focused' as 'focused' | 'blurred' | 'unknown' | undefined,
     // The logs in imgcat's folder, by name, and when each was written last
     logs: new Map<string, number>(),
-    // An imgcat from before 7.3 does not know --if-focused, nor does it say that it split
+    // An imgcat from before 7.4 does not know --if-focused, nor does it say that it split
     isNew: true,
     saysSplit: false,
     // What goes on while imgcat starts, and once it has split
