@@ -4,6 +4,7 @@ import { describe, expect, mock, test } from 'claude-code/testing'
 // Stands for the engine and for imgcat: what it was run with, and what it answers
 const stage = (on: On, options: { env?: Record<string, string> } = {}) => {
   const runs: string[][] = []
+  const lateLooks: string[] = []
   const toasts: string[] = []
   // What was written, by path: the session's log
   const files = new Map<string, string>()
@@ -19,16 +20,35 @@ const stage = (on: On, options: { env?: Record<string, string> } = {}) => {
     focus: 'focused' as 'focused' | 'blurred' | 'unknown' | undefined,
     // The logs in imgcat's folder, by name, and when each was written last
     logs: new Map<string, number>(),
+    // An imgcat from before 7.4 does not know --if-focused, nor does it say that it split
+    isNew: true,
+    saysSplit: false,
+    // What goes on while imgcat starts, and once it has split
+    beforeSplit: undefined as (() => void) | undefined,
+    afterSplit: undefined as (() => void) | undefined,
   }
+  // By the file's name: its folder can be spelled another way
+  const said = (path: string) => [...files].find(([file]) => file.endsWith(slashed(path).split('/').at(-1) ?? path))?.[1]
   const answer = (args: readonly string[]) => {
     if (world.exitCode !== undefined) return world.exitCode
     if (args.includes('--add')) return world.hasViewer ? 0 : 4
+    if (args.includes('--close')) {
+      if (!world.hasViewer) return 4
+      world.hasViewer = false
+
+      return 0
+    }
     if (!args.includes('--pane')) return 0
+    const look = args.indexOf('--if-focused')
+    if (look >= 0 && !world.isNew) return 2
+    if (look >= 0 && !world.hasViewer && said(`${args[look + 1]}`) !== 'focused') return 3
     if (!world.hasViewer && args.includes('--if-front') && !world.isTitleInFront) return 3
     world.hasViewer = true
 
     return 0
   }
+  // The engine hands paths on with backslashes
+  const slashed = (path: string) => path.replaceAll('\\', '/')
   const clock = mock.clock(on)
   mock.env(on, options.env ?? { WT_SESSION: 'pane-1', TEMP: 'T:' })
   on('session.start', (_, e) => ({ cwd: e.cwd }))
@@ -47,8 +67,6 @@ const stage = (on: On, options: { env?: Record<string, string> } = {}) => {
 
     return { deny: 'no such directory' }
   })
-  // The engine hands paths on with backslashes
-  const slashed = (path: string) => path.replaceAll('\\', '/')
   on('fs.read', (_, e) => {
     const text = files.get(slashed(e.path))
 
@@ -73,14 +91,23 @@ const stage = (on: On, options: { env?: Record<string, string> } = {}) => {
   on('process.run', (_, e) => {
     if (!world.isBundled && !world.isInstalled) return { deny: 'no such program' }
     expect(e.argv[0] === 'imgcat').toBe(!world.isBundled)
-    runs.push(e.argv.slice(1))
+    // Without the late look and its file, which the tests below ask for by itself
+    const look = e.argv.indexOf('--if-focused')
+    if (look >= 0) lateLooks.push(slashed(`${e.argv[look + 1]}`))
+    runs.push(e.argv.slice(1).filter((_, i) => look < 0 || (i + 1 !== look && i + 1 !== look + 1)))
+    const isPane = e.argv.includes('--pane')
+    if (isPane) world.beforeSplit?.()
+    const hadViewer = world.hasViewer
+    const exitCode = answer(e.argv)
+    const isSplit = isPane && exitCode === 0 && !hadViewer
+    if (isSplit) world.afterSplit?.()
 
-    return { value: { exitCode: answer(e.argv), stdout: '', stderr: world.stderr, isStdoutTruncated: false, isStderrTruncated: false } }
+    return { value: { exitCode, stdout: isSplit && world.saysSplit ? 'split\n' : '', stderr: world.stderr, isStdoutTruncated: false, isStderrTruncated: false } }
   })
   on('tool.call', () => ({ result: {} }))
   on('state.get', () => ({ value: { value: world.focus, version: 1 } }))
 
-  return { runs, toasts, files, removed, world, clock }
+  return { runs, lateLooks, toasts, files, removed, world, clock }
 }
 
 const START = { cwd: '/', surface: 'terminal', isInteractive: true } as const
@@ -209,6 +236,122 @@ describe('images Claude sends', () => {
   })
 })
 
+describe('a split goes where the keyboard is when it opens', () => {
+  const FILE = 'T:/imgcat/claude-abc.focus'
+
+  test('so imgcat looks once more right before it splits, and the images wait when the person has gone', async ($, on) => {
+    // 2026-12-24: imgcat took 5.7 s to split on a busy machine, and the person was in another tab after .06 s
+    const { runs, lateLooks, files, world, clock } = stage(on)
+    await $.session.start(START)
+    world.saysSplit = true
+    world.beforeSplit = () => {
+      expect(files.get(FILE)).toBe('focused')
+      world.focus = 'blurred'
+      // What the hook on the engine's focus writes; the kit has no way to raise that
+      files.set(FILE, 'blurred')
+    }
+    await $.tool.call(sendFiles('a.png'))
+    await clock.settle()
+    expect(lateLooks).toEqual([FILE])
+    expect(runs).toEqual([['--pane', 'a.png'], ['--ring']])
+
+    // Back, and staying: the look at 5 s finds it, and still a moment later
+    world.beforeSplit = undefined
+    world.focus = 'focused'
+    await clock.advance(5000)
+    await clock.advance(1000)
+    expect(files.get(FILE)).toBe('focused')
+    expect(runs.slice(2)).toEqual([['--pane', 'a.png']])
+    await clock.advance(20000)
+    expect(runs.length).toBe(3)
+  })
+
+  test('and one that opened in another tab all the same is closed, and the images wait', async ($, on) => {
+    const { runs, files, world, clock } = stage(on)
+    await $.session.start(START)
+    world.saysSplit = true
+    world.afterSplit = () => {
+      world.focus = 'blurred'
+    }
+    await $.tool.call(sendFiles('a.png'))
+    await clock.settle()
+    // It may still be the split itself that has the keyboard
+    await clock.advance(3900)
+    expect(runs).toEqual([['--pane', 'a.png']])
+    await clock.advance(400)
+    expect(runs.slice(1)).toEqual([['--close'], ['--ring']])
+    expect(world.hasViewer).toBe(false)
+    expect(files.get('T:/imgcat/claude-abc.log')).toMatch(/not beside this session/)
+
+    world.afterSplit = undefined
+    world.focus = 'focused'
+    await clock.advance(20000)
+    expect(runs.slice(3)).toEqual([['--pane', 'a.png']])
+  })
+
+  test('but one that took the keyboard and gave it back is beside this session', async ($, on) => {
+    const { runs, world, clock } = stage(on)
+    await $.session.start(START)
+    world.saysSplit = true
+    world.afterSplit = () => {
+      world.focus = 'blurred'
+    }
+    await $.tool.call(sendFiles('a.png'))
+    await clock.settle()
+    await clock.advance(3100)
+    world.focus = 'focused'
+    await clock.advance(500)
+    // Gone after that: the split stays
+    world.focus = 'blurred'
+    await clock.advance(20000)
+    expect(runs).toEqual([['--pane', 'a.png']])
+  })
+
+  test('and so is one during which the keyboard never left', async ($, on) => {
+    const { runs, world, clock } = stage(on)
+    await $.session.start(START)
+    world.saysSplit = true
+    await $.tool.call(sendFiles('a.png'))
+    await clock.advance(20000)
+    expect(runs).toEqual([['--pane', 'a.png']])
+  })
+
+  test('a viewer that is only starting in the wrong tab is closed once it is there', async ($, on) => {
+    const { runs, world, clock } = stage(on)
+    await $.session.start(START)
+    world.saysSplit = true
+    world.afterSplit = () => {
+      world.focus = 'blurred'
+      world.hasViewer = false
+    }
+    await $.tool.call(sendFiles('a.png'))
+    await clock.settle()
+    await clock.advance(5000)
+    world.hasViewer = true
+    await clock.advance(1500)
+    // Not there at 4 and 5 s
+    expect(runs).toEqual([['--pane', 'a.png'], ['--close'], ['--close'], ['--close'], ['--ring']])
+    expect(world.hasViewer).toBe(false)
+  })
+
+  test('an imgcat that does not know the late look is asked once', async ($, on) => {
+    const { runs, lateLooks, world, clock } = stage(on)
+    await $.session.start(START)
+    world.isNew = false
+    await $.tool.call(sendFiles('a.png'))
+    await clock.settle()
+    world.hasViewer = false
+    await $.tool.call(sendFiles('b.png'))
+    await clock.settle()
+    expect(lateLooks.length).toBe(1)
+    expect(runs).toEqual([
+      ['--pane', 'a.png'],
+      ['--pane', 'a.png'],
+      ['--pane', 'b.png'],
+    ])
+  })
+})
+
 test('an image Claude reads only joins an open viewer', async ($, on) => {
   const { runs, toasts, clock } = stage(on)
   await $.session.start(START)
@@ -297,11 +440,12 @@ test('logs not written for a week go', async ($, on) => {
   const { removed, world, clock } = stage(on)
   const now = clock.now()
   world.logs.set('claude-old.log', now - 8 * 24 * 3600 * 1000)
+  world.logs.set('claude-old.focus', now - 8 * 24 * 3600 * 1000)
   world.logs.set('claude-new.log', now - 3600 * 1000)
   world.logs.set('other.log', now - 8 * 24 * 3600 * 1000)
   await $.session.start(START)
   await clock.settle()
-  expect(removed).toEqual(['T:/imgcat/claude-old.log'])
+  expect(removed).toEqual(['T:/imgcat/claude-old.log', 'T:/imgcat/claude-old.focus'])
 })
 
 test('without a viewer of its own the installed imgcat runs, and with none it says how to get it', async ($, on) => {
